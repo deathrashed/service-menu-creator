@@ -1,0 +1,737 @@
+#!/usr/bin/env python3
+"""Create and edit simple KDE 6 service menus without editing desktop syntax."""
+import base64,configparser,json,os,shlex,subprocess,sys,tempfile
+from pathlib import Path
+MARKER='X-ServiceMenuCreator-Managed=true'
+TARGETS={'both':'all/allfiles;inode/directory;','files':'all/allfiles;','folders':'inode/directory;'}
+SELECT={'all':'%F','one':'%f','none':''}
+def quote(value):
+ if any(c in value for c in '\n\r\0'):raise ValueError('Fields cannot contain line breaks.')
+ return '"'+value.replace('\\','\\\\\\\\').replace('"','\\\\"').replace('`','\\\\`').replace('$','\\\\$').replace('%','%%')+'"'
+RUNNERS={'direct':'','python':'/usr/bin/python3','bash':'/usr/bin/bash','sh':'/usr/bin/sh','node':'node'}
+def command_for(item):
+ program=item.get('program','');runner=item.get('runner','direct')
+ if runner not in RUNNERS:raise ValueError('Unknown program type.')
+ if item.get('selection')=='custom':
+  if not item.get('_advanced') or item.get('arguments'):raise ValueError('Enter the complete advanced command in the Program field.')
+  return ('konsole --hold -e ' if item.get('terminal') else '')+program
+ words=([RUNNERS[runner]] if RUNNERS[runner] else [])+[program,*shlex.split(item.get('arguments',''))]
+ if item.get('terminal'):words=['konsole','--hold','-e',*words]
+ result=' '.join(map(quote,words));selected=SELECT[item['selection']]
+ return result+(' '+selected if selected else '')
+def selection_limits(fields):
+ minimum=int(fields.get('min',0));maximum=int(fields.get('max',0));raw=str(fields.get('required','')).strip()
+ if raw in ('','0'):numbers=[]
+ else:
+  try:numbers=[int(x.strip()) for x in raw.split(',')]
+  except ValueError:raise ValueError('Exact selection counts must be numbers separated by commas.')
+ if minimum<0 or maximum<0 or any(n<1 for n in numbers) or (maximum and minimum>maximum) or any((minimum and n<minimum) or (maximum and n>maximum) for n in numbers):raise ValueError('Selection limits are inconsistent.')
+ return minimum,maximum,','.join(map(str,numbers))
+def build(fields):
+ group='actions' in fields
+ actions=fields['actions'] if group else [{k:fields[k] for k in ('name','program','arguments','selection','icon')}]
+ if not actions or actions[0].get('separator') or actions[-1].get('separator'):raise ValueError('A menu must start and end with an action.')
+ for left,right in zip(actions,actions[1:]):
+  if left.get('separator') and right.get('separator'):raise ValueError('Remove consecutive separators.')
+ for item in actions:
+  if item.get('separator'):continue
+  for key in ('name','program'):
+   if not item.get(key,'').strip():raise ValueError(f'Every action needs a {key}.')
+  if item.get('selection') not in (*SELECT,'custom'):raise ValueError('Invalid selection settings.')
+ for value in [fields.get('name',''),fields.get('submenu',''),fields.get('icon',''),fields.get('mimetypes',''),fields.get('protocols',''),fields.get('tryexec',''),*(x.get(k,'') for x in actions if not x.get('separator') for k in ('name','program','arguments','icon','subcategory','subcategory_icon','category'))]:
+  if any(c in value for c in '\n\r\0'):raise ValueError('Fields cannot contain line breaks.')
+ if fields['targets'] not in TARGETS and fields['targets']!='custom':raise ValueError('Invalid file type setting.')
+ mime=TARGETS.get(fields['targets'],fields.get('mimetypes','').strip())
+ if not mime:raise ValueError('Enter at least one MIME type.')
+ if not mime.endswith(';'):mime+=';'
+ minimum,maximum,required=selection_limits(fields)
+ nested=bool(fields.get('nested',False))
+ if nested and fields.get('protocols','file') not in ('','file'):raise ValueError('Nested actions currently support local files only.')
+ ids=[('_SEPARATOR_' if item.get('separator') else ('item%03d'%i if group else 'run')) for i,item in enumerate(actions)]
+ title=fields.get('name','') or fields.get('submenu','') or actions[0]['name']
+ result=['[Desktop Entry]','Type=Service','Name='+title,'MimeType='+mime,'X-KDE-Protocols='+fields.get('protocols','file'),'Actions='+('' if nested else ';'.join(ids)+';'),MARKER]
+ if nested:result+=['X-SMC-NestedMenu=true','X-SMC-Actions='+';'.join(ids)+';','X-SMC-Order='+str(int(fields.get('order',0))),'NoDisplay=true','Hidden=true']
+ for key,value in (('X-KDE-MinNumberOfUrls',minimum),('X-KDE-MaxNumberOfUrls',maximum),('X-KDE-RequiredNumberOfUrls',required)):
+  if value:result.append(key+'='+str(value))
+ if fields.get('tryexec') and not nested:raise ValueError('Requires Program is available for nested menus only.')
+ if fields.get('tryexec'):result.append('TryExec='+fields['tryexec'])
+ if fields.get('submenu'):result.append('X-KDE-Submenu='+fields['submenu'])
+ priority=fields.get('priority','TopLevel' if fields.get('top') else '')
+ if priority not in ('','Important','TopLevel'):raise ValueError('Invalid menu placement.')
+ if priority:result.append('X-KDE-Priority='+priority)
+ if fields.get('icon'):result.append('Icon='+fields['icon'])
+ if group:
+  encoded=base64.b64encode(json.dumps(fields,ensure_ascii=False).encode()).decode();result.append('X-ServiceMenuCreator-Data='+encoded)
+ else:
+  for key in ('program','arguments','targets','selection'):result.append('X-ServiceMenuCreator-'+key.title()+'='+fields[key])
+ for ident,item in zip(ids,actions):
+  if item.get('separator'):continue
+  command=command_for(item)
+  icon=item.get('icon') or fields.get('icon','')
+  result+=['',f'[Desktop Action {ident}]','Name='+item['name']]
+  if icon:result.append('Icon='+icon)
+  result.append('Exec='+command)
+  if nested:
+   if item.get('category'):result.append('X-KDE-Submenu='+item['category'])
+   if item.get('subcategory'):result.append('X-SMC-Submenu='+item['subcategory'])
+   result.append('X-SMC-Section='+str(sum(1 for prior in actions[:ids.index(ident)] if prior.get('separator'))))
+   if item.get('subcategory_icon'):result.append('X-SMC-SubmenuIcon='+item['subcategory_icon'])
+ result.append('');return '\n'.join(result)
+def read_managed(path):
+ text=Path(path).read_text()
+ if MARKER not in text.splitlines():raise ValueError('Only menus created by this tool can be edited.')
+ c=configparser.ConfigParser(interpolation=None,strict=False);c.optionxform=str;c.read_string(text);e=c['Desktop Entry']
+ if 'X-ServiceMenuCreator-Data' in e:return json.loads(base64.b64decode(e['X-ServiceMenuCreator-Data']).decode())
+ a=c['Desktop Action run'];action={'name':a.get('Name',''),'program':e.get('X-ServiceMenuCreator-Program',''),'arguments':e.get('X-ServiceMenuCreator-Arguments',''),'selection':e.get('X-ServiceMenuCreator-Selection','all'),'icon':a.get('Icon','')}
+ return {'name':e.get('Name',action['name']),'targets':e.get('X-ServiceMenuCreator-Targets','both'),'submenu':e.get('X-KDE-Submenu',''),'icon':e.get('Icon',''),'top':e.get('X-KDE-Priority')=='TopLevel','actions':[action]}
+def install(path,fields,overwrite=False):
+ data=build(fields).encode();path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
+ if not overwrite:
+  with path.open('xb') as f:f.write(data)
+  path.chmod(0o755);return
+ if not path.is_file() or MARKER not in path.read_text().splitlines():raise ValueError('Only menus created by this tool can be edited.')
+ with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:tmp=Path(f.name);f.write(data)
+ try:tmp.chmod(0o755);os.replace(tmp,path)
+ finally:tmp.unlink(missing_ok=True)
+def ordered_action_keys(ids):
+ result=[];group=[]
+ for key in ids:
+  if key=='_SEPARATOR_':result.extend(sorted(group));group=[];result.append(key)
+  else:group.append(key)
+ result.extend(sorted(group));return result
+def read_external(path,home=None):
+ import re,uuid
+ path=Path(path);home=Path(home or Path.home());base=home/'Scripts/dolphin';marker=f'# Installed by {base}/apply-dolphin-menus.sh; edit the template in {base}/menus instead.\n'
+ if path.is_symlink():raise ValueError('Symbolic-link menu files cannot be edited safely.')
+ installed=path.read_text();source=path;original=installed
+ if installed.startswith(marker):
+  source=base/'menus'/path.name
+  if source.is_symlink() or not source.is_file():raise ValueError('The source template is missing or is a symbolic link.')
+  original=source.read_text()
+ c=configparser.ConfigParser(interpolation=None,strict=True);c.optionxform=str;c.read_string(installed);entry=c['Desktop Entry'];ids=[x for x in entry.get('Actions','').split(';') if x]
+ if source!=path:
+  template_config=configparser.ConfigParser(interpolation=None,strict=True);template_config.optionxform=str;template_config.read_string(original)
+  template_ids=[x for x in template_config['Desktop Entry'].get('Actions','').split(';') if x]
+  if template_ids!=ids or any(not template_config.has_section('Desktop Action '+x) for x in ids if x!='_SEPARATOR_'):raise ValueError('The installed menu and its template have different action lists. Resolve those differences before editing.')
+ if not ids or len([x for x in ids if x!='_SEPARATOR_'])!=len(set(x for x in ids if x!='_SEPARATOR_')):raise ValueError('Menu has no actions or has duplicate action identifiers.')
+ ids=ordered_action_keys(ids)
+ actions=[]
+ for key in ids:
+  if key=='_SEPARATOR_':actions.append({'separator':True});continue
+  section='Desktop Action '+key
+  if not c.has_section(section):raise ValueError(f'Missing action section: {key}')
+  action=c[section];raw=action.get('Exec','');tokens=[]
+  try:tokens=shlex.split(raw)
+  except ValueError:pass
+  selected='none'
+  if tokens and tokens[-1] in ('%f','%F'):selected='one' if tokens.pop()=='%f' else 'all'
+  advanced=not tokens or any('%' in token for token in tokens)
+  if advanced:program=raw;args='';selected='custom'
+  else:program=tokens[0];args=shlex.join(tokens[1:])
+  import re as _re
+  section_pattern=_re.compile(r'(?ms)^\[Desktop Action '+_re.escape(key)+r'\][ \t]*\n(.*?)(?=^\[[^\]\r\n]+\][ \t]*$|\Z)')
+  match=section_pattern.search(installed);source_block=match.group(1) if match else ''
+  item={'_source_block':source_block,'_source_path':str(path),'name':action.get('Name',key),'program':program,'arguments':args,'selection':selected,'icon':action.get('Icon',''),'runner':'direct','terminal':False,'_key':key,'_raw_exec':raw,'_advanced':advanced}
+  item['_original']={k:item[k] for k in ('name','program','arguments','selection','icon','runner','terminal')};actions.append(item)
+ mime=entry.get('MimeType','');target=next((k for k,v in TARGETS.items() if v==mime),'custom')
+ def number(key):
+  try:return int(entry.get(key,'0'))
+  except ValueError:return 0
+ data={'name':entry.get('Name',path.stem),'targets':target,'mimetypes':mime,'protocols':entry.get('X-KDE-Protocols',''),'tryexec':entry.get('TryExec',''),'min':number('X-KDE-MinNumberOfUrls'),'max':number('X-KDE-MaxNumberOfUrls'),'required':entry.get('X-KDE-RequiredNumberOfUrls',''),'submenu':entry.get('X-KDE-Submenu',''),'icon':entry.get('Icon',''),'top':entry.get('X-KDE-Priority')=='TopLevel','priority':entry.get('X-KDE-Priority',''),'actions':actions}
+ state={'order_prefix':'smc-'+uuid.uuid4().hex[:10]+'-','source':source,'original':original,'installed':installed,'marker':marker if source!=path else '', 'base':base,'diverged':source!=path and installed!=marker+original.replace('@DOLPHIN@',str(base)),'initial':{k:data[k] for k in ('targets','mimetypes','protocols','tryexec','min','max','required','submenu','icon','top','priority')}}
+ return data,state
+
+def save_external(path,fields,state,home=None,preview=False):
+ import re,uuid,stat,shutil
+ path=Path(path);home=Path(home or Path.home());source=state['source']
+ if path.is_symlink() or source.is_symlink() or path.read_text()!=state['installed'] or source.read_text()!=state['original']:raise ValueError('The menu changed since it was opened. Reload it before saving.')
+ actions=fields['actions']
+ if not actions or actions[0].get('separator') or any(a.get('separator') and b.get('separator') for a,b in zip(actions,actions[1:])):raise ValueError('Menus must start with an action and cannot have consecutive separators.')
+ for item in actions:
+  if item.get('separator'):continue
+  if not item.get('name','').strip() or not item.get('program','').strip():raise ValueError('Every action needs a name and program.')
+  if item.get('selection') not in (*SELECT,'custom'):raise ValueError('Invalid selection handling.')
+  for key in ('name','program','arguments','icon'):
+   if any(c in item.get(key,'') for c in '\n\r\0'):raise ValueError('Fields cannot contain line breaks.')
+ for key in ('submenu','icon','mimetypes','protocols','tryexec'):
+  if any(c in fields.get(key,'') for c in '\n\r\0'):raise ValueError('Fields cannot contain line breaks.')
+ # KDE sorts action identifiers inside each separator-delimited group.
+ groups=[];group=[]
+ for item in actions:
+  if item.get('separator'):groups.append(group);group=[]
+  else:group.append(item.get('_key'))
+ groups.append(group)
+ reorder=any(None in g or g!=sorted(g) for g in groups)
+ prefix=state['order_prefix'];ids=[];renames={}
+ for index,item in enumerate(actions):
+  if item.get('separator'):ids.append('_SEPARATOR_');continue
+  key=prefix+f'{index:04d}' if reorder else item['_key'];ids.append(key)
+  if item.get('_key'):renames[item['_key']]=key
+ pattern=re.compile(r'(?m)^\[([^\]\r\n]+)\][ \t]*(?:\r?\n|$)');bykey={item.get('_key'):item for item in actions if not item.get('separator') and item.get('_key')}
+ def setkey(block,key,value,remove=False):
+  pat=re.compile(r'(?m)^[ \t]*'+re.escape(key)+r'=.*(?:\n|$)')
+  if remove:return pat.sub('',block)
+  line=key+'='+value+'\n'
+  if pat.search(block):return pat.sub(lambda _:line,block,count=1)
+  return block+('' if not block or block.endswith('\n') else '\n')+line
+ def update_action(block,item):
+  original=item.get('_original',{})
+  if item.get('name')!=original.get('name'):block=setkey(block,'Name',item['name'])
+  if item.get('icon','')!=original.get('icon',''):block=setkey(block,'Icon',item.get('icon',''),remove=not item.get('icon'))
+  changed=any(item.get(k,'')!=original.get(k,'') for k in ('program','arguments','selection','runner','terminal'))
+  if changed or not original:
+   if item.get('_advanced') and item['selection']!='custom' and item['program']==original.get('program'):raise ValueError('Replace the advanced command with a program before changing selection handling.')
+   if item['selection']=='custom':
+    if item.get('arguments'):raise ValueError('Put the complete advanced command in the Program field.')
+    if not item.get('_advanced'):raise ValueError('Invalid custom command.')
+    command=('konsole --hold -e ' if item.get('terminal') else '')+item['program']
+   else:
+    command=command_for(item)
+   block=setkey(block,'Exec',command)
+  return block
+ def render(text):
+  matches=list(pattern.finditer(text));parts=[];found=set();original_blocks={}
+  for position,match in enumerate(matches):
+   if match.group(1).startswith('Desktop Action '):original_blocks[match.group(1)[len('Desktop Action '):]]=text[match.end():(matches[position+1].start() if position+1<len(matches) else len(text))]
+  if not matches:raise ValueError('Invalid desktop file.')
+  parts.append(text[:matches[0].start()])
+  for i,match in enumerate(matches):
+   section=match.group(1);block=text[match.end():(matches[i+1].start() if i+1<len(matches) else len(text))]
+   header=text[match.start():match.end()]
+   if section=='Desktop Entry':
+    block=setkey(block,'Actions',';'.join(ids)+';');initial=state['initial']
+    if fields.get('submenu','')!=initial['submenu']:block=setkey(block,'X-KDE-Submenu',fields.get('submenu',''),remove=not fields.get('submenu'))
+    if fields.get('icon','')!=initial['icon']:block=setkey(block,'Icon',fields.get('icon',''),remove=not fields.get('icon'))
+    if fields.get('targets')!=initial['targets'] or (fields.get('targets')=='custom' and fields.get('mimetypes','')!=initial['mimetypes']):
+     mime=TARGETS.get(fields.get('targets'),fields.get('mimetypes','').strip())
+     if not mime:raise ValueError('Enter at least one MIME type.')
+     if not mime.endswith(';'):mime+=';'
+     block=setkey(block,'MimeType',mime)
+    minimum,maximum,required=selection_limits(fields)
+    for field,key in (('min','X-KDE-MinNumberOfUrls'),('max','X-KDE-MaxNumberOfUrls'),('required','X-KDE-RequiredNumberOfUrls'),('protocols','X-KDE-Protocols'),('tryexec','TryExec')):
+     value=required if field=='required' else fields.get(field,0 if field in ('min','max') else '')
+     if value!=initial[field]:
+      if any(c in str(value) for c in '\n\r\0'):raise ValueError('Fields cannot contain line breaks.')
+      block=setkey(block,key,str(value),remove=not value)
+    priority=fields.get('priority','TopLevel' if fields.get('top') else '')
+    if priority!=initial['priority']:
+     if priority not in ('','Important','TopLevel'):raise ValueError('Invalid menu placement.')
+     block=setkey(block,'X-KDE-Priority',priority,remove=not priority)
+   elif section.startswith('Desktop Action '):
+    old=section[len('Desktop Action '):]
+    if old in bykey:
+     found.add(old);item=bykey[old];header='[Desktop Action '+renames[old]+']\n';block=update_action(block,item)
+   parts.extend((header,block))
+  if found!=set(bykey):raise ValueError('An action section is missing from the template.')
+  for ident,item in zip(ids,actions):
+   if item.get('separator') or item.get('_key'):continue
+   block=update_action(original_blocks.get(item.get('_copy_of'),item.get('_source_block','')),item);block=setkey(block,'Name',item['name']);
+   if item.get('icon'):block=setkey(block,'Icon',item['icon'])
+   parts.extend(('\n[Desktop Action '+ident+']\n',block))
+
+  return ''.join(parts)
+ updated=render(state['original'])
+ installed=state['marker']+render(state['installed'][len(state['marker']):]) if state['marker'] else updated
+ if preview:return installed
+ backup=home/'.local/state/service-menu-creator/backups'/uuid.uuid4().hex;backup.mkdir(mode=0o700,parents=True,exist_ok=False)
+ (backup/'installed.desktop').write_text(state['installed']);(backup/'installed.desktop').chmod(0o600)
+ if source!=path:(backup/'template.desktop').write_text(state['original']);(backup/'template.desktop').chmod(0o600)
+ def replace(target,content):
+  mode=stat.S_IMODE(target.stat().st_mode)
+  with tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as f:tmp=Path(f.name);f.write(content.encode())
+  try:tmp.chmod(mode);os.replace(tmp,target)
+  finally:tmp.unlink(missing_ok=True)
+ try:
+  replace(source,updated)
+  if source!=path:replace(path,installed)
+ except OSError:
+  if source.read_text()!=state['original']:replace(source,state['original'])
+  raise
+ return backup
+
+def move_draft_action(actions,source,target,category,subcategory,current_category,nested):
+ if not 0<=source<len(actions) or actions[source].get('separator'):raise ValueError('Select an action to move.')
+ if not nested and category!=current_category:
+  if sum(not x.get('separator') for x in actions)!=1:raise ValueError('This standard menu has several actions. Create a nested menu to move individual actions across categories.')
+  current_category=category
+ if nested:
+  actions[source]['category']=category if category!=current_category else ''
+  actions[source]['subcategory']=subcategory
+ if target is not None and 0<=target<len(actions) and target!=source:
+  item=actions.pop(source);actions.insert(target,item)
+ return current_category
+def new_menu_path(directory,name):
+ import re
+ slug=re.sub(r'[^a-z0-9]+','-',name.lower()).strip('-') or 'action';path=Path(directory)/('created-'+slug+'.desktop');n=2
+ while os.path.lexists(path):path=Path(directory)/('created-'+slug+'-'+str(n)+'.desktop');n+=1
+ return path
+
+def move_existing_action(path,row,category,home=None,expected=None,priority=None):
+ import copy,re,uuid,stat
+ path=Path(path);home=Path(home or Path.home())
+ if path.is_symlink():raise ValueError('Symbolic-link menu files cannot be moved safely.')
+ text=path.read_text()
+ if expected is not None and text!=expected:raise ValueError('The menu changed since it was opened. Reload it before moving.')
+ if not category.strip() or any(c in category for c in '\n\r\0'):raise ValueError('Choose a valid category.')
+ if priority is not None and priority not in ('','Important','TopLevel'):raise ValueError('Choose a valid menu placement.')
+ managed=MARKER in text.splitlines()
+ if managed:data=read_managed(path);state=None
+ else:data,state=read_external(path,home)
+ if data.get('nested'):raise ValueError('Nested actions can be moved in the draft preview.')
+ rows=data['actions']
+ if not 0<=row<len(rows) or rows[row].get('separator'):raise ValueError('Select an action to move.')
+ if sum(not x.get('separator') for x in rows)<2:raise ValueError('Move this single-action menu by changing its category instead.')
+ item=rows.pop(row)
+ while rows and rows[0].get('separator'):rows.pop(0)
+ rows[:]=[x for i,x in enumerate(rows) if not (x.get('separator') and i and rows[i-1].get('separator'))]
+ if managed:
+  while rows and rows[-1].get('separator'):rows.pop()
+ if managed:
+  destination_data=copy.deepcopy(data);destination_data['submenu']=category;destination_data['name']=category;destination_data['actions']=[item]
+  if priority is not None:destination_data['priority']=priority;destination_data['top']=priority=='TopLevel'
+  destination_text=build(destination_data);build(data)
+ else:
+  body=text[len(state['marker']):] if state['marker'] else text
+  match=re.search(r'(?ms)^\[Desktop Entry\][ \t]*\n(.*?)(?=^\[[^\]\r\n]+\][ \t]*$|\Z)',body)
+  if not match or not item.get('_source_block'):raise ValueError('Could not safely copy this action.')
+  header=match.group(1)
+  def setkey(block,key,value):
+   pattern=re.compile(r'(?m)^[ \t]*'+re.escape(key)+r'=.*(?:\n|$)');line=key+'='+value+'\n'
+   return pattern.sub(lambda _:line,block,count=1) if pattern.search(block) else block+('' if block.endswith('\n') else '\n')+line
+  header=setkey(header,'Actions',item['_key']+';');header=setkey(header,'X-KDE-Submenu',category)
+  if priority is not None:
+   if priority:header=setkey(header,'X-KDE-Priority',priority)
+   else:header=re.sub(r'(?m)^[ \t]*X-KDE-Priority=.*(?:\n|$)','',header)
+  destination_text='[Desktop Entry]\n'+header+'\n[Desktop Action '+item['_key']+']\n'+item['_source_block']
+ dest=path.parent/('moved-'+uuid.uuid4().hex+'.desktop');created=False;inode=None;tmp=None
+ try:
+  with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=path.parent,delete=False) as f:
+   tmp=Path(f.name);f.write(destination_text)
+  tmp.chmod(stat.S_IMODE(path.stat().st_mode)|0o100);os.link(tmp,dest);created=True;inode=dest.stat().st_ino;tmp.unlink();tmp=None
+  if managed:
+   if path.read_text()!=text:raise ValueError('The menu changed while moving. Reload it before saving.')
+   backup=home/'.local/state/service-menu-creator/backups'/uuid.uuid4().hex;backup.mkdir(mode=0o700,parents=True,exist_ok=False);(backup/'installed.desktop').write_text(text);(backup/'installed.desktop').chmod(0o600)
+   install(path,data,True)
+  else:save_external(path,data,state,home)
+ except BaseException:
+  if created and dest.is_file() and dest.stat().st_ino==inode and dest.read_text()==destination_text:dest.unlink()
+  raise
+ finally:
+  if tmp is not None:tmp.unlink(missing_ok=True)
+ return dest
+
+def pick_icon(parent,current=''):
+ import re,json
+ from PyQt6.QtCore import Qt,QUrl,QByteArray,QTimer
+ from PyQt6.QtGui import QIcon,QPixmap,QPainter
+ from PyQt6.QtNetwork import QNetworkAccessManager,QNetworkRequest,QNetworkReply
+ from PyQt6.QtSvg import QSvgRenderer
+ from PyQt6.QtWidgets import QDialog,QDialogButtonBox,QFileDialog,QHBoxLayout,QLabel,QLineEdit,QListWidget,QListWidgetItem,QPushButton,QTabWidget,QVBoxLayout,QWidget
+ dialog=QDialog(parent);dialog.setWindowTitle('Choose Icon');dialog.resize(720,540);layout=QVBoxLayout(dialog);tabs=QTabWidget();layout.addWidget(tabs)
+ local=QWidget();local_layout=QVBoxLayout(local);search=QLineEdit();search.setPlaceholderText('Filter installed icons');local_layout.addWidget(search);local_list=QListWidget();local_layout.addWidget(local_list);browse=QPushButton('Choose File…');local_layout.addWidget(browse);tabs.addTab(local,'Installed')
+ remote=QWidget();remote_layout=QVBoxLayout(remote);line=QHBoxLayout();query=QLineEdit();query.setPlaceholderText('Search Iconify');button=QPushButton('Search');line.addWidget(query);line.addWidget(button);remote_layout.addLayout(line);remote_list=QListWidget();remote_layout.addWidget(remote_list);status=QLabel('Search online for an icon.');remote_layout.addWidget(status);tabs.addTab(remote,'Iconify')
+ buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel);layout.addWidget(buttons);buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject)
+ icons=[];seen=set()
+ for folder in (Path.home()/'.local/share/icons/dolphin-service-menus/white',Path('/usr/share/icons/Adwaita/symbolic/actions')):
+  if folder.is_dir():
+   for p in sorted(folder.glob('*.svg')):
+    if p.name not in seen:icons.append(p);seen.add(p.name)
+ def populate():
+  needle=search.text().casefold();local_list.clear()
+  for path in icons:
+   if needle in path.stem.casefold():
+    item=QListWidgetItem(QIcon(str(path)),path.stem);item.setData(Qt.ItemDataRole.UserRole,str(path));local_list.addItem(item)
+ search.textChanged.connect(populate);populate()
+ def pickfile():
+  path,_=QFileDialog.getOpenFileName(dialog,'Choose Icon',str(Path.home()),'Images (*.svg *.png *.xpm)')
+  if path:dialog.chosen=path;dialog.accept()
+ browse.clicked.connect(pickfile)
+ manager=QNetworkAccessManager(dialog);generation=[0]
+ def fetch(url,callback):
+  reply=manager.get(QNetworkRequest(QUrl(url)));timer=QTimer(reply);timer.setSingleShot(True);timer.timeout.connect(reply.abort);timer.start(10000)
+  def finished():
+   try:
+    if reply.error()!=QNetworkReply.NetworkError.NoError:callback(None,reply.errorString())
+    else:callback(bytes(reply.readAll()),'')
+   finally:reply.deleteLater()
+  reply.finished.connect(finished)
+ def search_remote():
+  from urllib.parse import quote as urlquote
+  term=query.text().strip()
+  if not term:return
+  generation[0]+=1;token=generation[0];remote_list.clear();status.setText('Searching Iconify…')
+  def results(raw,error):
+   if token!=generation[0]:return
+   if error:status.setText('Search failed: '+error);return
+   try:refs=json.loads(raw.decode()).get('icons',[])[:36]
+   except (ValueError,UnicodeError):status.setText('Iconify returned an invalid response.');return
+   status.setText('Choose an icon.' if refs else 'No icons found.')
+   for ref in refs:
+    if not re.fullmatch(r'[a-z0-9-]+:[a-z0-9-]+',ref):continue
+    item=QListWidgetItem(ref);item.setData(Qt.ItemDataRole.UserRole,ref);remote_list.addItem(item);prefix,name=ref.split(':')
+    def icon_done(svg,err,item=item,token=token):
+     if token!=generation[0] or err or not svg or len(svg)>262144:return
+     lowered=svg.lower()
+     if b'<!doctype' in lowered or b'<!entity' in lowered or b'<script' in lowered or b'http://' in lowered.replace(b'http://www.w3.org/2000/svg',b'') or b'https://' in lowered or b'file:' in lowered or b'data:' in lowered:return
+     svg=svg.replace(b'currentColor',b'#eff0f1');renderer=QSvgRenderer(QByteArray(svg))
+     if not renderer.isValid():return
+     pix=QPixmap(32,32);pix.fill(Qt.GlobalColor.transparent);painter=QPainter(pix);renderer.render(painter);painter.end();item.setIcon(QIcon(pix));item.setData(Qt.ItemDataRole.UserRole+1,svg)
+    fetch('https://api.iconify.design/'+urlquote(prefix)+'/'+urlquote(name)+'.svg',icon_done)
+  fetch('https://api.iconify.design/search?query='+urlquote(term)+'&limit=36',results)
+ button.clicked.connect(search_remote);query.returnPressed.connect(search_remote)
+ local_list.itemDoubleClicked.connect(lambda *_:dialog.accept());remote_list.itemDoubleClicked.connect(lambda *_:dialog.accept())
+ if dialog.exec()!=QDialog.DialogCode.Accepted:return None
+ if hasattr(dialog,'chosen'):return dialog.chosen
+ item=(local_list if tabs.currentIndex()==0 else remote_list).currentItem()
+ if item is None:return None
+ if tabs.currentIndex()==0:return item.data(Qt.ItemDataRole.UserRole)
+ svg=item.data(Qt.ItemDataRole.UserRole+1)
+ if not svg:return None
+ ref=item.data(Qt.ItemDataRole.UserRole);folder=Path.home()/'.local/share/icons/service-menu-creator';folder.mkdir(parents=True,exist_ok=True);dest=folder/(ref.replace(':','--')+'.svg')
+ if dest.exists() and dest.read_bytes()==svg:return str(dest)
+ candidate=dest;n=2
+ while True:
+  try:
+   with candidate.open('xb') as f:f.write(svg)
+   return str(candidate)
+  except FileExistsError:candidate=dest.with_name(dest.stem+f'-{n}.svg');n+=1
+
+def main():
+ from PyQt6.QtCore import Qt,QLocale,QTimer,pyqtSignal
+ from PyQt6.QtGui import QIcon,QShortcut,QKeySequence
+ from PyQt6.QtWidgets import QApplication,QCheckBox,QComboBox,QFileDialog,QFormLayout,QHBoxLayout,QGridLayout,QFrame,QLabel,QLineEdit,QListWidget,QMainWindow,QMessageBox,QPushButton,QSplitter,QStackedWidget,QTreeWidget,QTreeWidgetItem,QPlainTextEdit,QVBoxLayout,QWidget,QSpinBox,QScrollArea,QGroupBox,QAbstractItemView,QTabWidget,QButtonGroup,QRadioButton
+ app=QApplication(sys.argv);sys.path.insert(0,str(Path(__file__).resolve().parent/'Service-Menu-Creator-Resources'));from quickview_theme import apply_theme;from menu_removal import remove_menu;apply_theme(app);directory=Path(os.environ.get('XDG_DATA_HOME',Path.home()/'.local/share'))/'kio/servicemenus';directory.mkdir(parents=True,exist_ok=True)
+ class EditorWindow(QMainWindow):
+  confirm_close=None
+  def closeEvent(self,event):
+   if self.confirm_close and not self.confirm_close():event.ignore();return
+   super().closeEvent(event)
+ window=EditorWindow();window.setWindowTitle('Service Menu Creator');window.resize(1100,720)
+ central=QWidget();window.setCentralWidget(central);outer=QVBoxLayout(central);outer.setContentsMargins(0,0,0,0);outer.setSpacing(0);split=QSplitter();outer.addWidget(split,1)
+ left=QWidget();left.setObjectName('sidebar');ll=QVBoxLayout(left);ll.setContentsMargins(12,14,10,12);ll.setSpacing(8);search=QLineEdit();search.setObjectName('search');search.setAccessibleName('Search Menus');search.setPlaceholderText('Search Menus');search.setClearButtonEnabled(True);ll.addWidget(search)
+ class ViewChoice(QFrame):
+  currentIndexChanged=pyqtSignal(int)
+  def __init__(self):
+   super().__init__();self.setObjectName('choices');self.setAccessibleName('Sidebar View');self.group=QButtonGroup(self);row=QHBoxLayout(self);row.setContentsMargins(2,2,2,2);row.setSpacing(2)
+   for i,label in enumerate(('Formatted','Source')):
+    button=QRadioButton(label);self.group.addButton(button,i);row.addWidget(button)
+   self.group.button(0).setChecked(True);self.group.idToggled.connect(lambda i,on:self.currentIndexChanged.emit(i) if on else None)
+  def currentIndex(self):return self.group.checkedId()
+  def setCurrentIndex(self,index):
+   if self.group.button(index):self.group.button(index).setChecked(True)
+ mode=ViewChoice();ll.addWidget(mode)
+ class MenuTree(QTreeWidget):
+  def __init__(self):
+   super().__init__();self.drag_active=False;self.move_handler=None;self.drag_begin=None;self.drag_end=None
+   self.setDragEnabled(True);self.setAcceptDrops(True);self.setDropIndicatorShown(True);self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+  def startDrag(self,actions):
+   self.drag_active=True
+   if self.drag_begin:self.drag_begin()
+   try:super().startDrag(actions)
+   finally:
+    self.drag_active=False
+    if self.drag_end:self.drag_end()
+  def dropEvent(self,event):
+   source=self.currentItem();target=self.itemAt(event.position().toPoint())
+   if event.source() is self and source and target and self.move_handler and self.move_handler(source,target):event.acceptProposedAction()
+   else:event.ignore()
+ sidebar=QStackedWidget();tree=MenuTree();tree.setAccessibleName('Menu Preview');tree.setHeaderHidden(True);sidebar.addWidget(tree)
+ source_panel=QWidget();source_layout=QVBoxLayout(source_panel);source_layout.setContentsMargins(0,0,0,0);listing=QListWidget();listing.setAccessibleName('Menu Source Files');source_layout.addWidget(listing);source_label=QLabel('Source Preview');source_layout.addWidget(source_label);source_preview=QPlainTextEdit();source_preview.setAccessibleName('Source Preview');source_preview.setReadOnly(True);source_preview.setPlaceholderText('Select a file to view its source');source_layout.addWidget(source_preview);sidebar.addWidget(source_panel);ll.addWidget(sidebar)
+ empty_search=QLabel('No Matching Menus');empty_search.setObjectName('note');empty_search.hide();ll.addWidget(empty_search);sidehint=QLabel('Actions shown depend on the selected file or folder in Dolphin.');sidehint.setWordWrap(True);sidehint.setObjectName('note');ll.addWidget(sidehint);new=QPushButton('New Menu');remove_menu_button=QPushButton('Remove Menu…');remove_menu_button.setEnabled(False);menu_buttons=QHBoxLayout();menu_buttons.addWidget(new);menu_buttons.addWidget(remove_menu_button);ll.addLayout(menu_buttons);split.addWidget(left)
+ panel=QWidget();panel.setObjectName('page');layout=QVBoxLayout(panel);layout.setContentsMargins(20,14,20,12);layout.setSpacing(10)
+ header=QFrame();header.setObjectName('header');header_layout=QVBoxLayout(header);header_layout.setContentsMargins(0,0,0,10);header_layout.setSpacing(4);heading=QLabel('Service Menus');heading.setObjectName('heading');heading_font=heading.font();heading_font.setPointSizeF(max(heading_font.pointSizeF()+4,14));heading.setFont(heading_font);header_layout.addWidget(heading);hint=QLabel('Organize actions, commands and menu placement.');hint.setObjectName('note');hint.setWordWrap(True);header_layout.addWidget(hint);layout.addWidget(header)
+ tabs=QTabWidget();layout.addWidget(tabs)
+ action_page=QWidget();action_layout=QVBoxLayout(action_page);action_scroll=QScrollArea();action_scroll.setWidgetResizable(True);action_scroll.setMinimumSize(0,0);action_scroll.setWidget(action_page);tabs.addTab(action_scroll,'Actions')
+ action_heading=QLabel('Actions and Separators');action_heading.setObjectName('section');action_layout.addWidget(action_heading);action_list=QListWidget();action_list.setAccessibleName('Menu Actions');action_list.setMaximumHeight(135);action_layout.addWidget(action_list)
+ controls=QGridLayout();controls.setHorizontalSpacing(6);controls.setVerticalSpacing(6);add=QPushButton('Add');duplicate=QPushButton('Duplicate');copy_button=QPushButton('Copy');paste_button=QPushButton('Paste');separator=QPushButton('Separator');remove=QPushButton('Remove');up=QPushButton('Move Up');down=QPushButton('Move Down')
+ for i,b in enumerate((add,duplicate,copy_button,paste_button,separator,remove,up,down)):controls.addWidget(b,i//4,i%4)
+ action_layout.addLayout(controls);actionform=QFormLayout();action_layout.addLayout(actionform)
+ name=QLineEdit();actionform.addRow('Action Name',name)
+ runner=QComboBox()
+ for label,value in (('Run Executable','direct'),('Run with Python','python'),('Run with Bash','bash'),('Run with sh','sh'),('Run with Node.js','node')):runner.addItem(label,value)
+ actionform.addRow('Run As',runner)
+ program=QLineEdit();browse=QPushButton('Browse…');line=QHBoxLayout();line.addWidget(program);line.addWidget(browse);actionform.addRow('Program',line)
+ arguments=QLineEdit();arguments.setPlaceholderText('Optional arguments, e.g. --verbose');actionform.addRow('Arguments',arguments)
+ selection=QComboBox();selection.addItem('All Selected Items Together','all');selection.addItem('One Item at a Time','one');selection.addItem('Do Not Pass Selection','none');selection.addItem('Existing Command (Advanced)','custom');actionform.addRow('Pass Selection',selection)
+ terminal=QCheckBox('Keep output open in Konsole');actionform.addRow('Terminal',terminal)
+ action_category=QLineEdit();action_category.setPlaceholderText('Uses the menu category when empty');actionform.addRow('Action Category',action_category)
+ subcategory=QLineEdit();subcategory.setPlaceholderText('Optional path, e.g. Convert/Formats');actionform.addRow('Subcategory',subcategory)
+ subcategory_icon=QLineEdit();subcategory_icon.setPlaceholderText('Optional icon for this subcategory');subbrowse=QPushButton('Choose…');subline=QHBoxLayout();subline.addWidget(subcategory_icon);subpreview=QLabel();subpreview.setFixedSize(32,32);subline.addWidget(subpreview);subline.addWidget(subbrowse);actionform.addRow('Subcategory Icon',subline)
+ icon=QLineEdit();icon.setPlaceholderText('Icon name or file (optional)');pickicon=QPushButton('Choose…');line2=QHBoxLayout();line2.addWidget(icon);iconpreview=QLabel();iconpreview.setFixedSize(32,32);line2.addWidget(iconpreview);line2.addWidget(pickicon);actionform.addRow('Action Icon',line2);action_layout.addStretch()
+ settings_page=QWidget();settings_layout=QVBoxLayout(settings_page);settings_scroll=QScrollArea();settings_scroll.setWidgetResizable(True);settings_scroll.setMinimumSize(0,0);settings_scroll.setWidget(settings_page);tabs.addTab(settings_scroll,'Menu Settings');form=QFormLayout();settings_layout.addLayout(form)
+ nested=QCheckBox('Use nested Custom Actions menu');nested.setToolTip('Nested actions appear under Actions → Custom Actions.');form.addRow('Menu Type',nested)
+ submenu=QComboBox();submenu.setEditable(True);submenu.addItems(['Files','Development','Documents','Image','Video','Audio','Rename','Git','Archive','']);form.addRow('Category',submenu)
+ targets=QComboBox();targets.addItem('Files and Folders','both');targets.addItem('Files','files');targets.addItem('Folders','folders');targets.addItem('Custom MIME Types','custom');form.addRow('Show For',targets)
+ mimetypes=QLineEdit();mimetypes.setPlaceholderText('image/png;application/pdf;');form.addRow('MIME Types',mimetypes)
+ limits=QHBoxLayout();minimum=QSpinBox();maximum=QSpinBox();required=QLineEdit();required.setPlaceholderText('Any or 1,3')
+ for widget in (minimum,maximum):widget.setRange(0,9999);widget.setSpecialValueText('Any')
+ for title,widget in (('Min',minimum),('Max',maximum),('Exactly',required)):limits.addWidget(QLabel(title));limits.addWidget(widget)
+ form.addRow('Selection Count',limits)
+ protocols=QLineEdit();protocols.setPlaceholderText('file (default); comma-separated');form.addRow('Protocols',protocols)
+ tryexec=QLineEdit();tryexec.setPlaceholderText('Optional executable (nested menus only)');form.addRow('Requires Program',tryexec)
+ menu_order=QSpinBox();menu_order.setRange(-9999,9999);menu_order.setToolTip('Lower numbers appear first among nested menus.');form.addRow('Menu Order',menu_order)
+ placement=QComboBox();placement.addItem('Actions Menu','');placement.addItem('Top Level','TopLevel');placement.addItem('Important','Important');form.addRow('Placement',placement)
+ category_icon=QLineEdit();category_icon.setPlaceholderText('Fallback icon name or file');catbrowse=QPushButton('Choose…');catline=QHBoxLayout();catline.addWidget(category_icon);catpreview=QLabel();catpreview.setFixedSize(32,32);catline.addWidget(catpreview);catline.addWidget(catbrowse);form.addRow('Category Icon',catline);settings_layout.addStretch()
+ split.addWidget(panel);split.setSizes([280,820]);footer=QFrame();footer.setObjectName('footer');footer_layout=QHBoxLayout(footer);footer_layout.setContentsMargins(16,9,16,9);status=QLabel('');status.setObjectName('pending');status.setAccessibleName('Change Status');status.setWordWrap(True);footer_layout.addWidget(status,1);openfile=QPushButton('Open Menu File');footer_layout.addWidget(openfile);save=QPushButton('Save Menu');save.setObjectName('primary');footer_layout.addWidget(save);outer.addWidget(footer)
+ current=[None];actions=[];loading=[False];editable=[True];external=[None];loaded_text=[None];baseline=[None];copied=[None]
+ def blank_action():return {'name':'','program':'','arguments':'','selection':'all','icon':'','runner':'direct','terminal':False,'subcategory':'','subcategory_icon':'','category':''}
+ def category_fields():
+  title=submenu.currentText().strip() or next((a.get('name','') for a in actions if not a.get('separator')),'Action')
+  return {'name':title,'targets':targets.currentData(),'mimetypes':mimetypes.text().strip(),'protocols':protocols.text().strip(),'tryexec':tryexec.text().strip(),'min':minimum.value(),'max':maximum.value(),'required':required.text().strip(),'nested':nested.isChecked(),'order':menu_order.value(),'submenu':submenu.currentText().strip(),'icon':category_icon.text().strip(),'top':placement.currentData()=='TopLevel','priority':placement.currentData(),'actions':actions}
+ def update_list(row=None):
+  if row is None:row=action_list.currentRow()
+  action_list.blockSignals(True);action_list.clear()
+  for item in actions:action_list.addItem('──────── Separator ────────' if item.get('separator') else item.get('name') or 'Untitled Action')
+  if actions:action_list.setCurrentRow(max(0,min(row,len(actions)-1)))
+  action_list.blockSignals(False);select_action();schedule_preview()
+ def select_action():
+  row=action_list.currentRow();item=actions[row] if 0<=row<len(actions) else {'separator':True};enabled=editable[0] and not item.get('separator')
+  loading[0]=True
+  name.setText(item.get('name',''));program.setText(item.get('program',''));arguments.setText(item.get('arguments',''));icon.setText(item.get('icon',''))
+  idx=selection.findData(item.get('selection','all'));selection.setCurrentIndex(max(idx,0));idx=runner.findData(item.get('runner','direct'));runner.setCurrentIndex(max(idx,0));terminal.setChecked(item.get('terminal',False));action_category.setText(item.get('category',''));subcategory.setText(item.get('subcategory',''));subcategory_icon.setText(item.get('subcategory_icon',''));loading[0]=False
+  for w in (name,program,arguments,icon,selection,browse,pickicon,runner,terminal):w.setEnabled(enabled)
+  for w in (action_category,subcategory,subcategory_icon,subbrowse):w.setEnabled(enabled and nested.isChecked() and external[0] is None)
+ def update_action():
+  if loading[0]:return
+  row=action_list.currentRow()
+  if not 0<=row<len(actions) or actions[row].get('separator'):return
+  actions[row].update(name=name.text(),program=program.text(),arguments=arguments.text(),selection=selection.currentData(),icon=icon.text(),runner=runner.currentData(),terminal=terminal.isChecked(),category=action_category.text(),subcategory=subcategory.text(),subcategory_icon=subcategory_icon.text())
+  action_list.item(row).setText(name.text() or 'Untitled Action');schedule_preview()
+ def set_editable(value):
+  editable[0]=value
+  for w in (submenu,targets,placement,category_icon,catbrowse,add,duplicate,copy_button,paste_button,separator,remove,up,down,save,nested,mimetypes,minimum,maximum,required,protocols,tryexec,menu_order):w.setEnabled(value)
+  nested.setEnabled(value and external[0] is None);mimetypes.setEnabled(value and targets.currentData()=='custom');menu_order.setEnabled(value and nested.isChecked() and external[0] is None);tryexec.setEnabled(value and external[0] is None);placement.setEnabled(value and not nested.isChecked());select_action()
+ def has_changes():
+  return baseline[0] is not None and category_fields()!=baseline[0]
+ def discard_changes():
+  if not has_changes():return True
+  return QMessageBox.question(window,'Unsaved Changes','Discard the unsaved changes to this menu?')==QMessageBox.StandardButton.Yes
+ window.confirm_close=discard_changes
+ def reset():
+  if not discard_changes():return
+  import copy
+  current[0]=None;external[0]=None;loaded_text[0]=None;remove_menu_button.setEnabled(False);listing.clearSelection();tree.blockSignals(True);tree.clearSelection();tree.setCurrentItem(None);tree.blockSignals(False);source_preview.clear();submenu.setCurrentText('Files');targets.setCurrentIndex(0);placement.setCurrentIndex(0);nested.setChecked(False);mimetypes.clear();minimum.setValue(0);maximum.setValue(0);required.clear();protocols.setText('file');tryexec.clear();menu_order.setValue(0);category_icon.clear();actions[:]=[blank_action()];set_editable(True);update_list(0);baseline[0]=copy.deepcopy(category_fields());status.setText('No Changes')
+ def localized(group,key,default=''):
+  locale=QLocale.system().name();return group.get(f'{key}[{locale}]',group.get(f'{key}[{locale.split("_")[0]}]',group.get(key,default)))
+ def filter_sidebar():
+  needle=search.text().strip().casefold()
+  def filter_item(item,parent_match=False):
+   own=bool(needle and needle in item.text(0).casefold());children=[filter_item(item.child(i),parent_match or own) for i in range(item.childCount())]
+   visible=not needle or parent_match or own or any(children);item.setHidden(not visible)
+   if needle and children and any(children):item.setExpanded(True)
+   return visible
+  visible_tree=any([filter_item(tree.topLevelItem(i)) for i in range(tree.topLevelItemCount())])
+  visible_files=False
+  for i in range(listing.count()):
+   item=listing.item(i);visible=not needle or needle in item.text().casefold();item.setHidden(not visible);visible_files|=visible
+  empty_search.setVisible(bool(needle) and not (visible_tree if mode.currentIndex()==0 else visible_files))
+ def refresh(select=None):
+  listing.blockSignals(True);tree.blockSignals(True);listing.clear();tree.clear();groups={};target_item=None;row=action_list.currentRow();active=current[0].name if current[0] else '@draft'
+  def node(parts,iconname='',nested_node=False,category_name='',priority=''):
+   parent=None;prefix=()
+   for index,label in enumerate(parts):
+    prefix=prefix+(label,)
+    if prefix not in groups:
+     item=QTreeWidgetItem(parent,[label]) if parent else QTreeWidgetItem([label])
+     if parent is None:tree.addTopLevelItem(item)
+     if iconname and index==len(parts)-1:item.setIcon(0,QIcon(iconname) if iconname.startswith('/') else QIcon.fromTheme(iconname))
+     item.setData(0,Qt.ItemDataRole.UserRole+2,'group');item.setData(0,Qt.ItemDataRole.UserRole+3,(prefix[1] if len(prefix)>1 else '') if nested_node else category_name);item.setData(0,Qt.ItemDataRole.UserRole+4,'/'.join(prefix[2:]) if nested_node else '');item.setData(0,Qt.ItemDataRole.UserRole+5,nested_node);item.setData(0,Qt.ItemDataRole.UserRole+6,priority);groups[prefix]=item
+    parent=groups[prefix]
+   return parent
+  def add_rows(filename,category,iconname,is_nested,rows,priority=''):
+   nonlocal target_item
+   for index,item in enumerate(rows):
+    cat=item.get('category') or category or 'Top Level';sub=item.get('subcategory','') if is_nested else ''
+    display=cat+(' (Top Level)' if priority=='TopLevel' and category else ' (Important)' if priority=='Important' and category else '')
+    parts=(['Custom Actions',cat] if is_nested else [display])+([part for part in sub.split('/') if part] if sub else [])
+    parent=node(parts,item.get('subcategory_icon') if sub else iconname,is_nested,cat,priority)
+    if item.get('separator'):
+     sep=QTreeWidgetItem(parent,['────────']);sep.setFlags(sep.flags() & ~Qt.ItemFlag.ItemIsSelectable);continue
+    child=QTreeWidgetItem(parent,[item.get('name') or 'Untitled Action']);child.setData(0,Qt.ItemDataRole.UserRole,filename);child.setData(0,Qt.ItemDataRole.UserRole+1,index);child.setData(0,Qt.ItemDataRole.UserRole+3,cat);child.setData(0,Qt.ItemDataRole.UserRole+4,sub);child.setData(0,Qt.ItemDataRole.UserRole+5,is_nested);child.setData(0,Qt.ItemDataRole.UserRole+6,priority);child.setToolTip(0,'Unsaved menu' if filename=='@draft' else filename)
+    iconvalue=item.get('icon') or iconname;child.setIcon(0,QIcon(iconvalue) if iconvalue.startswith('/') else QIcon.fromTheme(iconvalue))
+    if filename==active and index==row:target_item=child
+  for path in sorted(directory.glob('*.desktop'),key=lambda p:p.name.casefold()):
+   listing.addItem(path.name)
+   if path.name==active and editable[0]:continue
+   try:
+    config=configparser.ConfigParser(interpolation=None,strict=False);config.optionxform=str;config.read(path);entry=config['Desktop Entry'];category=localized(entry,'X-KDE-Submenu');is_nested=entry.get('X-SMC-NestedMenu','').lower()=='true';ids=[v for v in entry.get('X-SMC-Actions' if is_nested else 'Actions','').split(';') if v];ids=ids if is_nested else ordered_action_keys(ids);rows=[]
+    for index,ident in enumerate(ids):
+     if ident=='_SEPARATOR_':rows.append({'separator':True});continue
+     section='Desktop Action '+ident
+     if not config.has_section(section):rows.append({'separator':True});continue
+     action=config[section];rows.append({'name':localized(action,'Name',ident),'icon':action.get('Icon',''),'category':action.get('X-KDE-Submenu','') if is_nested else '','subcategory':action.get('X-SMC-Submenu',''),'subcategory_icon':action.get('X-SMC-SubmenuIcon','')})
+    add_rows(path.name,category,entry.get('Icon',''),is_nested,rows,entry.get('X-KDE-Priority',''))
+   except (OSError,configparser.Error,KeyError):continue
+  if editable[0] and actions:add_rows(active,submenu.currentText(),category_icon.text(),nested.isChecked(),actions,placement.currentData())
+  if current[0]:
+   found=listing.findItems(current[0].name,Qt.MatchFlag.MatchExactly)
+   if found:listing.setCurrentItem(found[0])
+  try:
+   draft=category_fields()
+   rendered=save_external(current[0],draft,external[0],preview=True) if external[0] is not None else build(draft)
+   source_preview.setPlainText(rendered);source_label.setText('Source Preview (includes unsaved changes)')
+  except (OSError,ValueError,KeyError):
+   source_preview.setPlainText(current[0].read_text() if current[0] and current[0].exists() else '');source_label.setText('Saved Source (complete required fields to preview changes)')
+  if target_item:
+   tree.setCurrentItem(target_item);parent=target_item.parent()
+   while parent:parent.setExpanded(True);parent=parent.parent()
+  listing.blockSignals(False);tree.blockSignals(False);filter_sidebar()
+ def schedule_preview():
+  if not loading[0] and not tree.drag_active:
+   if baseline[0] is not None:status.setText('Unsaved Changes' if has_changes() else 'No Changes')
+   preview_timer.start(180)
+ def choose_formatted(item):
+  if not item:return
+  if not item.data(0,Qt.ItemDataRole.UserRole):
+   def first(node):
+    for i in range(node.childCount()):
+     child=node.child(i)
+     if child.data(0,Qt.ItemDataRole.UserRole):return child
+     match=first(child)
+     if match:return match
+    return None
+   child=first(item)
+   if child:tree.setCurrentItem(child)
+   return
+  filename=item.data(0,Qt.ItemDataRole.UserRole);index=item.data(0,Qt.ItemDataRole.UserRole+1)
+  if filename=='@draft':
+   if current[0] is not None:reset()
+   if isinstance(index,int) and index<action_list.count():action_list.setCurrentRow(index)
+   return
+  matches=listing.findItems(filename,Qt.MatchFlag.MatchExactly)
+  if matches:
+   if listing.currentItem()!=matches[0]:listing.setCurrentItem(matches[0])
+   elif current[0] is None or current[0].name!=filename:choose()
+   if isinstance(index,int) and index<action_list.count():action_list.setCurrentRow(index)
+ def choose_file(field,title,filter=''):
+  path,_=QFileDialog.getOpenFileName(window,title,str(Path.home()),filter)
+  if path:field.setText(path)
+ def choose_icon(field):
+  try:
+   chosen=pick_icon(window,field.text())
+   if chosen:field.setText(chosen)
+  except (OSError,ValueError) as e:QMessageBox.warning(window,'Cannot Choose Icon',str(e))
+ def preview_icon(field,label):
+  value=field.text().strip();image=QIcon(value) if value.startswith('/') else QIcon.fromTheme(value);label.setPixmap(image.pixmap(32,32));label.setToolTip(value or 'No icon selected')
+ for field,label in ((category_icon,catpreview),(subcategory_icon,subpreview),(icon,iconpreview)):
+  field.textChanged.connect(lambda _value,field=field,label=label:preview_icon(field,label))
+ def choose():
+  item=listing.currentItem()
+  if not item:return
+  path=directory/item.text()
+  if current[0]!=path and not discard_changes():refresh(current[0]);return
+  import copy
+  current[0]=path;source_preview.setPlainText(path.read_text())
+  try:
+   text=path.read_text();managed=MARKER in text.splitlines();loaded_text[0]=text
+   if managed:data=read_managed(path);external[0]=None
+   else:data,external[0]=read_external(path)
+   loading[0]=True;submenu.setCurrentText(data.get('submenu',''));idx=targets.findData(data.get('targets','both'));targets.setCurrentIndex(max(idx,0));idx=placement.findData(data.get('priority','TopLevel' if data.get('top',False) else ''));placement.setCurrentIndex(max(idx,0));nested.setChecked(data.get('nested',False));mimetypes.setText(data.get('mimetypes',''));minimum.setValue(data.get('min',0));maximum.setValue(data.get('max',0));required.setText(str(data.get('required','') or ''));protocols.setText(data.get('protocols',''));tryexec.setText(data.get('tryexec',''));menu_order.setValue(data.get('order',0));category_icon.setText(data.get('icon',''));actions[:]=data.get('actions',[]);loading[0]=False;set_editable(True);update_list(0);baseline[0]=copy.deepcopy(category_fields())
+   remove_menu_button.setEnabled(True);status.setText('Existing menu — saving asks for confirmation and keeps a backup. Create a nested menu to use subcategories.' if not managed else 'Menu created by this tool — saving asks for confirmation.')
+  except (OSError,configparser.Error,KeyError,ValueError) as e:remove_menu_button.setEnabled(False);set_editable(False);actions.clear();update_list();status.setText(f'Cannot read menu: {e}')
+ def save_menu():
+  try:
+   data=category_fields();editing=current[0] is not None
+   if editing:
+    path=current[0]
+    warning='Save changes to this existing service menu?\n\nA backup will be kept. Reordering may change internal action identifiers used by KDE.'
+    if external[0] and external[0].get('diverged'):warning+='\n\nThe installed menu and its template differ; their unrelated settings will be preserved separately.'
+    if external[0]:
+     import re
+     name_changed=any(not x.get('separator') and x.get('_original') and x.get('name')!=x['_original'].get('name') and re.search(r'(?m)^Name\[[^]]+\]=',x.get('_source_block','')) for x in actions)
+     category_changed=submenu.currentText().strip()!=external[0]['initial']['submenu'] and re.search(r'(?m)^X-KDE-Submenu\[[^]]+\]=',external[0]['installed'])
+     if name_changed or category_changed:warning+='\n\nTranslated labels are preserved and may still appear in other languages.'
+    answer=QMessageBox.question(window,'Confirm Changes',warning)
+    if answer!=QMessageBox.StandardButton.Yes:return
+   else:path=new_menu_path(directory,data['name'])
+   if editing and external[0] is not None:
+    save_external(path,data,external[0]);fresh,external[0]=read_external(path);actions[:]=fresh['actions'];update_list(0)
+   else:
+    if editing:
+     if path.is_symlink() or path.read_text()!=loaded_text[0]:raise ValueError('The menu changed since it was opened. Reload it before saving.')
+     import uuid
+     backup=Path.home()/'.local/state/service-menu-creator/backups'/uuid.uuid4().hex;backup.mkdir(mode=0o700,parents=True,exist_ok=False);(backup/'installed.desktop').write_text(loaded_text[0]);(backup/'installed.desktop').chmod(0o600)
+    install(path,data,editing)
+   import copy
+   loaded_text[0]=path.read_text();current[0]=path;baseline[0]=copy.deepcopy(category_fields());refresh(path);status.setText(f'Saved {path.name}. Reopen the Dolphin menu to see it.')
+   subprocess.run(['kbuildsycoca6'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=False)
+  except (OSError,ValueError) as e:QMessageBox.warning(window,'Cannot Save',str(e))
+ def remove_selected_menu():
+  if current[0] is None or not discard_changes():return
+  warning='Move this menu and its source template, if present, to Trash?\n\nA backup will be kept. Associated programs and scripts will not be removed.'
+  if QMessageBox.question(window,'Remove Menu',warning,QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+  try:
+   path=current[0];template=external[0]['original'] if external[0] and external[0]['source']!=path else None
+   remove_menu(path,loaded_text[0],expected_template=template);baseline[0]=None;current[0]=None;external[0]=None;loaded_text[0]=None;refresh();reset();status.setText('Menu Moved to Trash');subprocess.run(['kbuildsycoca6'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=False)
+  except (OSError,ValueError,RuntimeError) as e:QMessageBox.warning(window,'Cannot Remove Menu',str(e))
+ def append(item):
+  index=action_list.currentRow()+1 if action_list.currentRow()>=0 else len(actions);actions.insert(index,item);update_list(index)
+ def duplicate_action():
+  import copy
+  row=action_list.currentRow()
+  if not 0<=row<len(actions) or actions[row].get('separator'):return
+  item=copy.deepcopy(actions[row]);oldkey=item.pop('_key',None)
+  if oldkey:item['_copy_of']=oldkey
+  item['name']=item.get('name','')+' Copy';actions.insert(row+1,item);update_list(row+1)
+ def copy_action():
+  import copy
+  row=action_list.currentRow()
+  if 0<=row<len(actions) and not actions[row].get('separator'):
+   copied[0]=copy.deepcopy(actions[row]);status.setText('Action copied. Select a menu and use Paste.')
+ def paste_action():
+  import copy
+  if copied[0] is None:return
+  item=copy.deepcopy(copied[0])
+  if item.get('_source_block') and external[0] is None:
+   if QMessageBox.question(window,'Copy Action','Copy the name, command and icon? Extra action-specific settings from the original file may not carry over.')!=QMessageBox.StandardButton.Yes:return
+  oldkey=item.pop('_key',None)
+  item.pop('_copy_of',None)
+  if oldkey and current[0] and item.get('_source_path')==str(current[0]):item['_copy_of']=oldkey
+  append(item)
+ def delete():
+  row=action_list.currentRow()
+  if 0<=row<len(actions):actions.pop(row);update_list(row)
+ def move(delta):
+  row=action_list.currentRow();other=row+delta
+  if 0<=row<len(actions) and 0<=other<len(actions):actions[row],actions[other]=actions[other],actions[row];update_list(other)
+ def drag_move(source,target):
+  filename=source.data(0,Qt.ItemDataRole.UserRole);row=source.data(0,Qt.ItemDataRole.UserRole+1);active=current[0].name if current[0] else '@draft'
+  if filename!=active or not isinstance(row,int):return False
+  category=target.data(0,Qt.ItemDataRole.UserRole+3) or submenu.currentText();sub=target.data(0,Qt.ItemDataRole.UserRole+4) or ''
+  if category=='Custom Actions':category=submenu.currentText()
+  target_file=target.data(0,Qt.ItemDataRole.UserRole);index=target.data(0,Qt.ItemDataRole.UserRole+1) if target_file==active else None
+  try:
+   before=submenu.currentText();source_nested=nested.isChecked();destination_nested=bool(target.data(0,Qt.ItemDataRole.UserRole+5));target_priority=target.data(0,Qt.ItemDataRole.UserRole+6) or '';source_priority=placement.currentData()
+   if source_nested and not destination_nested:raise ValueError('Copy the action into a standard menu, check it, then remove the original. Direct moves between nested and standard backends are not supported.')
+   if not source_nested and destination_nested:raise ValueError('Copy the action into a nested menu, check its behavior, then remove the original. Direct moves between standard and nested backends are not supported.')
+   if not source_nested and (category!=before or target_priority!=source_priority) and sum(not a.get('separator') for a in actions)>1:
+    if current[0] is None:raise ValueError('Save the new menu before moving one action into another category.')
+    if has_changes():raise ValueError('Save or discard your current edits before moving an action to another category.')
+    warning='Move this action to '+category+'?\n\nIt will be saved as a separate menu file with its existing selection rules. A backup of the original menu will be kept.'
+    if QMessageBox.question(window,'Confirm Move',warning)!=QMessageBox.StandardButton.Yes:return False
+    original=current[0];move_existing_action(original,row,category,expected=loaded_text[0],priority=target_priority);baseline[0]=None;choose();schedule_preview()
+    status.setText('Action moved and saved. Its selection rules were preserved.');subprocess.run(['kbuildsycoca6'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=False);return True
+   if not source_nested and target_file and target_file!=active and category==before and target_priority==source_priority:raise ValueError('Actions from different menu files cannot be reordered together in a standard menu.')
+   new_category=move_draft_action(actions,row,index,category,sub,before,source_nested)
+   if new_category!=before:submenu.setCurrentText(new_category)
+   if not source_nested and target_priority!=source_priority:
+    target_index=placement.findData(target_priority)
+    if target_index>=0:placement.setCurrentIndex(target_index)
+   update_list(index if index is not None else row);status.setText('Action moved in the preview. Save Menu to apply it.');schedule_preview();return True
+  except (OSError,ValueError) as e:QMessageBox.warning(window,'Cannot Move Action',str(e));return False
+ def open_menu():
+  if current[0]:subprocess.Popen(['kwrite',str(current[0])])
+ actionform.labelForField(line).setBuddy(program);actionform.labelForField(line2).setBuddy(icon);actionform.labelForField(subline).setBuddy(subcategory_icon);form.labelForField(catline).setBuddy(category_icon)
+ browse.setAccessibleName('Choose Program');pickicon.setAccessibleName('Choose Action Icon');subbrowse.setAccessibleName('Choose Subcategory Icon');catbrowse.setAccessibleName('Choose Category Icon')
+ browse.clicked.connect(lambda:choose_file(program,'Choose Program'));pickicon.clicked.connect(lambda:choose_icon(icon));subbrowse.clicked.connect(lambda:choose_icon(subcategory_icon));catbrowse.clicked.connect(lambda:choose_icon(category_icon))
+ preview_timer=QTimer(window);preview_timer.setSingleShot(True);tree.move_handler=drag_move;tree.drag_begin=preview_timer.stop;tree.drag_end=schedule_preview;preview_timer.timeout.connect(lambda:refresh(current[0]));submenu.currentTextChanged.connect(schedule_preview);category_icon.textChanged.connect(schedule_preview);nested.toggled.connect(schedule_preview);targets.currentIndexChanged.connect(schedule_preview);targets.currentIndexChanged.connect(lambda *_:mimetypes.setEnabled(editable[0] and targets.currentData()=='custom'));mimetypes.textChanged.connect(schedule_preview);protocols.textChanged.connect(schedule_preview);tryexec.textChanged.connect(schedule_preview);placement.currentIndexChanged.connect(schedule_preview);menu_order.valueChanged.connect(schedule_preview);minimum.valueChanged.connect(schedule_preview);maximum.valueChanged.connect(schedule_preview);required.textChanged.connect(schedule_preview);
+ search.textChanged.connect(filter_sidebar);mode.currentIndexChanged.connect(sidebar.setCurrentIndex);mode.currentIndexChanged.connect(filter_sidebar);tree.currentItemChanged.connect(lambda current,*_:choose_formatted(current));new.clicked.connect(reset);remove_menu_button.clicked.connect(remove_selected_menu);listing.currentItemChanged.connect(lambda *_:choose());action_list.currentRowChanged.connect(lambda *_:select_action())
+ for edit in (name,program,arguments,icon,action_category,subcategory,subcategory_icon):edit.textChanged.connect(update_action)
+ selection.currentIndexChanged.connect(update_action);runner.currentIndexChanged.connect(update_action);terminal.toggled.connect(update_action);add.clicked.connect(lambda:append(blank_action()));duplicate.clicked.connect(duplicate_action);copy_button.clicked.connect(copy_action);paste_button.clicked.connect(paste_action);nested.toggled.connect(lambda checked:(placement.setCurrentIndex(0) if checked else None,set_editable(editable[0])));
+ for widget in (tree,action_list):
+  for sequence,callback in (('Ctrl+C',copy_action),('Ctrl+V',paste_action),('Ctrl+D',duplicate_action)):
+   shortcut=QShortcut(QKeySequence(sequence),widget);shortcut.setContext(Qt.ShortcutContext.WidgetShortcut);shortcut.activated.connect(callback)
+ save_shortcut=QShortcut(QKeySequence.StandardKey.Save,window);save_shortcut.activated.connect(save_menu)
+ separator.clicked.connect(lambda:append({'separator':True}));remove.clicked.connect(delete);up.clicked.connect(lambda:move(-1));down.clicked.connect(lambda:move(1));save.clicked.connect(save_menu);openfile.clicked.connect(open_menu)
+ refresh();reset();window.show();sys.exit(app.exec())
+if __name__=='__main__':main()

@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(menuinspect LANGUAGES CXX)
+find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(KF6KIO REQUIRED)
+add_executable(menuinspect main.cpp)
+target_link_libraries(menuinspect PRIVATE Qt6::Widgets KF6::KIOWidgets)
